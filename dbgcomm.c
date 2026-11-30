@@ -25,6 +25,7 @@
 #include <arpa/inet.h>
 
 #include "miscadmin.h"
+#include "utils/acl.h"
 #if (PG_VERSION_NUM < 170000)
 #include "storage/backendid.h"
 #endif
@@ -77,6 +78,7 @@ typedef struct
 	int			status;
 	int			pid;
 	int			port;
+	Oid			owner;		/* role that the debug target is running as */
 } dbgcomm_target_slot_t;
 
 static dbgcomm_target_slot_t *dbgcomm_slots = NULL;
@@ -132,6 +134,7 @@ dbgcomm_init(void)
 		{
 			dbgcomm_slots[i].backendid = InvalidBackendId;
 			dbgcomm_slots[i].status = DBGCOMM_IDLE;
+			dbgcomm_slots[i].owner = InvalidOid;
 		}
 	}
 	LWLockRelease(getPLDebuggerLock());
@@ -326,6 +329,7 @@ dbgcomm_listen_for_proxy(void)
 	dbgcomm_slots[slot].status = DBGCOMM_LISTENING_FOR_PROXY;
 	dbgcomm_slots[slot].backendid = MyBackendId;
 	dbgcomm_slots[slot].pid = MyProcPid;
+	dbgcomm_slots[slot].owner = GetUserId();
 	LWLockRelease(getPLDebuggerLock());
 
 	/* Notify the client application that this backend is waiting for a proxy. */
@@ -429,8 +433,23 @@ dbgcomm_connect_to_target(BackendId targetBackend)
 	if (slot < 0 || dbgcomm_slots[slot].status != DBGCOMM_LISTENING_FOR_PROXY)
 	{
 		closesocket(sockfd);
+		LWLockRelease(getPLDebuggerLock());
 		ereport(ERROR,
 				(errmsg("target backend is not listening for a connection")));
+	}
+
+	/*
+	 * Only the role the target is running as, or a superuser, may attach to
+	 * it. Otherwise any role could take over another role's debug session.
+	 */
+	if (!superuser() && dbgcomm_slots[slot].owner != GetUserId())
+	{
+		closesocket(sockfd);
+		LWLockRelease(getPLDebuggerLock());
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("permission denied to attach to debug target"),
+				 errdetail("Only the role being debugged or a superuser can attach to a debug target.")));
 	}
 	remoteport = dbgcomm_slots[slot].port;
 	dbgcomm_slots[slot].port = localport;
